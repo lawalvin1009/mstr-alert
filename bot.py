@@ -6,7 +6,7 @@
 1R  ：賣三分一，止蝕移去入場價
 離場：BTC 日線收市跌穿之前 10 日低 -> 下個美股開市全部走
 """
-import datetime as dt, html, json, os, time, urllib.request
+import datetime as dt, html, json, os, re, time, urllib.error, urllib.request
 from zoneinfo import ZoneInfo
 
 NY, UK, UTC = ZoneInfo("America/New_York"), ZoneInfo("Europe/London"), dt.timezone.utc
@@ -53,7 +53,7 @@ def fetch_btc(now):
 def fetch_mstr(now):
     for host in ("query1", "query2"):
         try:
-            r = get(f"https://{host}.finance.yahoo.com/v8/finance/chart/MSTR?range=3y&interval=1d")["chart"]["result"][0]; break
+            r = get(f"https://{host}.finance.yahoo.com/v8/finance/chart/MSTR?range=2y&interval=1d")["chart"]["result"][0]; break
         except Exception as e: err = e
     else: raise SystemExit(f"攞唔到 MSTR 價格：{err}")
     q = r["indicators"]["quote"][0]; m = {}
@@ -130,10 +130,25 @@ def next_open(now):
 
 # ---------- 推送 ----------
 def push(pr, title, msg):
-    topic = os.environ.get("NTFY_TOPIC", "").strip(); print(f"[{pr}] {title} | {msg}")
-    if topic:
-        body = json.dumps({"topic": topic, "title": title, "message": msg, "priority": pr}).encode()
-        urllib.request.urlopen(urllib.request.Request("https://ntfy.sh", data=body, headers={"Content-Type": "application/json"}), timeout=30).read()
+    """成功回傳 True；暫時性問題回傳 False（下個鐘再試）；設定錯就停低講明原因"""
+    print(f"[{pr}] {title} | {msg}")
+    topic = os.environ.get("NTFY_TOPIC", "").strip().rstrip("/").split("/")[-1]   # 貼咗成條網址都得
+    if not topic: raise SystemExit("::error::NTFY_TOPIC is empty / 未填頻道名")
+    if not re.fullmatch(r"[-_A-Za-z0-9]{1,64}", topic):
+        raise SystemExit("::error::NTFY_TOPIC has invalid characters. Use only letters, numbers, - and _ / 頻道名只可以用英文、數字、- 同 _")
+    head = {"Content-Type": "application/json"}; token = os.environ.get("NTFY_TOKEN", "").strip()
+    if token: head["Authorization"] = "Bearer " + token
+    body = json.dumps({"topic": topic, "title": title, "message": msg, "priority": pr}).encode(); why = ""
+    for n in range(4):
+        try:
+            urllib.request.urlopen(urllib.request.Request("https://ntfy.sh", data=body, headers=head), timeout=30).read(); return True
+        except urllib.error.HTTPError as e:
+            try: why = f"HTTP {e.code} {json.loads(e.read()).get('error', '')}"
+            except Exception: why = f"HTTP {e.code}"
+            if e.code in (400, 401, 403, 404): raise SystemExit(f"::error::ntfy refused: {why}")
+        except OSError as e: why = f"{type(e).__name__}"
+        if n < 3: time.sleep(10 * (n + 1))
+    print(f"::warning::ntfy not reached, will retry next hour: {why}"); return False
 
 
 # ---------- 網頁 ----------
@@ -185,19 +200,20 @@ def main(now=None):
     live, ev, pos, pend, N = replay(b, sig, start - dt.timedelta(days=1), set(S["locks"]))
     if new:
         S["sent"] = [e[0] for e in ev]
-        push(3, "MSTR 提醒已經連接", f"BTC ${btc[-1][3]:,.0f}｜MSTR ${b[-1][4]:.2f}\n由而家開始記錄模擬單。")
+        if not push(3, "MSTR 提醒已經連接", f"BTC ${btc[-1][3]:,.0f}｜MSTR ${b[-1][4]:.2f}\n由而家開始記錄模擬單。"):
+            raise SystemExit("::error::ntfy busy, please run again / ntfy 太繁忙，請再行一次")
     for key, d, pr, title, msg in ev:
         if key in S["sent"]: continue
-        if key.startswith("1r-"): S["locks"].append(str(d))
+        if key.startswith("1r-") and str(d) not in S["locks"]: S["locks"].append(str(d))
         late = f"\n遲到提醒：呢件事發生喺 {d}" if d < now.astimezone(NY).date() else ""
-        push(pr, title, msg + late); S["sent"].append(key)
+        if push(pr, title, msg + late): S["sent"].append(key)
     stop = 2 * N / b[-1][4]; uk = now.astimezone(UK)
     if pend and 8 <= uk.hour < 22:      # 唔會半夜嘈你
         last = max(d for d in sig if sig[d] == pend); key = f"pend-{pend}-{next_open(now)}"
         if key not in S["sent"]:
-            if pend == "buy": push(4, "準備買 MSTR", f"BTC 突破 20 日高（{last}）\n{next_open(now)} 開市買\n估計止蝕闊度 {stop:.1%}\n{size(stop)}")
-            else: push(4, "準備走 MSTR", f"BTC 跌穿 10 日低（{last}）\n{next_open(now)} 開市全部走")
-            S["sent"].append(key)
+            if pend == "buy": ok = push(4, "準備買 MSTR", f"BTC 突破 20 日高（{last}）\n{next_open(now)} 開市買\n估計止蝕闊度 {stop:.1%}\n{size(stop)}")
+            else: ok = push(4, "準備走 MSTR", f"BTC 跌穿 10 日低（{last}）\n{next_open(now)} 開市全部走")
+            if ok: S["sent"].append(key)
     S["sent"], S["locks"] = S["sent"][-300:], S["locks"][-50:]
     S["archive"] = [{k: (str(v) if isinstance(v, dt.date) else v) for k, v in t.items()} for t in live]
     old = [t for t in replay(b, sig, b[21][0])[0] if t["out"] < start]
