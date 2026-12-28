@@ -1,0 +1,24 @@
+name: MSTR CFD
+on:
+  schedule:
+    - cron: "47 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: mstr-alert
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 cfd.py
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+      - name: Save record
+        run: |
+          git config user.name "btc-alert"
+          git config user.email "btc-alert@users.noreply.github.com"
+          git add state_cfd.json docs/cfd.html
+          git diff --cached --quiet || (git commit -m "update" && git pull --rebase -q && git push)
